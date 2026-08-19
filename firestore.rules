@@ -1,0 +1,184 @@
+rules_version = '2';
+
+// =============================================================================
+// Travail Connect — Firestore security rules
+// -----------------------------------------------------------------------------
+// Role-based access control:
+//   - client / worker / company → can read public listings, write only their
+//     own data
+//   - admin → full read/write access (verified by `profiles/{uid}.role == "admin"`)
+//
+// IMPORTANT: never use `allow read, write: if true;` — even one such rule
+// exposes the entire collection to the public internet.
+// =============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -----------------------------
+    // Helpers
+    // -----------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/profiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data.role == "admin";
+    }
+
+    // -----------------------------
+    // Profiles — each user owns their own doc; admins can read/write all
+    // -----------------------------
+    match /profiles/{uid} {
+      allow read: if isSignedIn() && (isOwner(uid) || isAdmin() || true);
+      // The "true" above on read keeps public profile lookups working for the
+      // public worker/company directory; tighten it if profiles must be private.
+      allow create: if isOwner(uid);
+      allow update: if isOwner(uid) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // -----------------------------
+    // Public directory: workers + companies
+    // (anyone can browse, only owner or admin can write)
+    // -----------------------------
+    match /workers/{id} {
+      allow read: if true;
+      allow create, update: if isOwner(id) || isAdmin();
+      allow delete: if isOwner(id) || isAdmin();
+    }
+    match /companies/{id} {
+      allow read: if true;
+      allow create, update: if isOwner(id) || isAdmin();
+      allow delete: if isOwner(id) || isAdmin();
+
+      // Showroom items (products, promos, trainings, reels, before/after, …)
+      // Public read. Any signed-in user can publish an item in a company
+      // showroom as long as the stored `ownerUid` matches their auth uid
+      // (so each user only owns the items they created). The company owner
+      // and admins can also moderate/delete any item.
+      match /showroom_items/{itemId} {
+        allow read: if true;
+        allow create: if isSignedIn()
+          && request.resource.data.ownerUid == request.auth.uid;
+        allow update: if isSignedIn()
+          && (resource.data.ownerUid == request.auth.uid || isOwner(id) || isAdmin());
+        allow delete: if isSignedIn()
+          && (resource.data.ownerUid == request.auth.uid || isOwner(id) || isAdmin());
+      }
+    }
+
+    // -----------------------------
+    // Posts / Requests / Reviews — owner-write, public-read, admin override
+    // -----------------------------
+    match /posts/{id} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.authorId == request.auth.uid;
+      allow update, delete: if (resource.data.authorId == request.auth.uid) || isAdmin();
+    }
+    match /requests/{id} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.clientId == request.auth.uid;
+      allow update, delete: if (resource.data.clientId == request.auth.uid) || isAdmin();
+    }
+    match /reviews/{id} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.authorId == request.auth.uid;
+      allow update, delete: if (resource.data.authorId == request.auth.uid) || isAdmin();
+    }
+
+    // -----------------------------
+    // Reports — anyone signed-in can file; only admin reads/manages
+    // -----------------------------
+    match /reports/{id} {
+      allow create: if isSignedIn();
+      allow read, update, delete: if isAdmin();
+    }
+
+    // -----------------------------
+    // Notifications — user reads own; admin can broadcast
+    // -----------------------------
+    match /notifications/{id} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() || (isSignedIn() && request.resource.data.userId == request.auth.uid);
+      allow update: if (resource.data.userId == request.auth.uid) || isAdmin();
+      allow delete: if (resource.data.userId == request.auth.uid) || isAdmin();
+    }
+    match /notifications_meta/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow write: if isOwner(uid) || isAdmin();
+    }
+
+    // -----------------------------
+    // Promotions — public read, admin write only
+    // -----------------------------
+    match /promotions/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // -----------------------------
+    // Dynamic settings (categories / cities / FAQ) — public read, admin write
+    // -----------------------------
+    match /settings_categories/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /settings_cities/{id}     { allow read: if true; allow write: if isAdmin(); }
+    match /settings_faq/{id}        { allow read: if true; allow write: if isAdmin(); }
+
+    // -----------------------------
+    // Admin audit log — admin-only
+    // -----------------------------
+    match /admin_logs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false; // logs are immutable
+    }
+
+    // -----------------------------
+    // Quotes — client (userId) creates; target pro (targetId) responds
+    // -----------------------------
+    match /quotes/{id} {
+      allow read: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.targetId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.targetId == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // -----------------------------
+    // Appointments — client + pro can read/update their own
+    // -----------------------------
+    match /appointments/{id} {
+      allow read: if isSignedIn() && (
+        resource.data.clientId == request.auth.uid ||
+        resource.data.proId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn() && request.resource.data.clientId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.clientId == request.auth.uid ||
+        resource.data.proId == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if isSignedIn() && (resource.data.clientId == request.auth.uid || isAdmin());
+    }
+
+
+
+    // -----------------------------
+    // Default deny — anything not explicitly allowed above
+    // -----------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
